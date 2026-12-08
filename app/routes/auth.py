@@ -5,10 +5,20 @@ from sqlalchemy.orm import Session
 from app.core.security import get_current_user
 from app.db.session import get_db
 from app.models.user import User
-from app.schemas.user import TokenResponse, UserCreate, UserLogin, UserResponse
+from app.schemas.user import (
+    LogoutResponse,
+    RefreshTokenRequest,
+    TokenPairResponse,
+    UserCreate,
+    UserLogin,
+    UserResponse,
+)
 from app.services.auth_service import (
     create_access_token,
+    create_refresh_token,
     hash_password,
+    revoke_refresh_token,
+    rotate_refresh_token,
     verify_password,
 )
 
@@ -40,7 +50,7 @@ def register(user_data: UserCreate, db: Session = Depends(get_db)):
     return new_user
 
 
-@router.post("/login", response_model=TokenResponse)
+@router.post("/login", response_model=TokenPairResponse)
 def login(user_data: UserLogin, db: Session = Depends(get_db)):
     user = db.scalar(
         select(User).where(User.email == user_data.email)
@@ -60,8 +70,45 @@ def login(user_data: UserLogin, db: Session = Depends(get_db)):
             detail="User account is inactive",
         )
 
-    access_token = create_access_token(str(user.id))
-    return TokenResponse(access_token=access_token)
+    access_token = create_access_token(subject=str(user.id))
+    refresh_token = create_refresh_token(db, user.id)
+    return TokenPairResponse(
+        access_token=access_token,
+        refresh_token=refresh_token,
+    )
+
+
+@router.post("/refresh", response_model=TokenPairResponse)
+def refresh_tokens(
+    payload: RefreshTokenRequest,
+    db: Session = Depends(get_db),
+):
+    result = rotate_refresh_token(db, payload.refresh_token)
+    if result is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired refresh token",
+        )
+
+    user, new_refresh_token = result
+    return TokenPairResponse(
+        access_token=create_access_token(subject=str(user.id)),
+        refresh_token=new_refresh_token,
+    )
+
+
+@router.post("/logout", response_model=LogoutResponse)
+def logout(
+    payload: RefreshTokenRequest,
+    db: Session = Depends(get_db),
+):
+    revoked = revoke_refresh_token(db, payload.refresh_token)
+    if not revoked:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired refresh token",
+        )
+    return LogoutResponse()
 
 
 @router.get("/me", response_model=UserResponse)

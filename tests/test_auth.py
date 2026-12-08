@@ -1,6 +1,11 @@
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+
 from sqlalchemy import select
 
+from app.core.security import hash_refresh_token
 from app.models import User
+from app.models.refresh_token import RefreshToken
 from app.services.auth_service import decode_access_token, verify_password
 from tests.conftest import TestingSessionLocal
 
@@ -191,3 +196,151 @@ def test_get_profile_inactive_user(client):
     )
     assert response.status_code == 403
     assert response.json()["detail"] == "User account is inactive"
+
+
+def _register_and_login(
+    client,
+    email: str,
+    password: str = "StrongPassword123",
+):
+    registration = client.post(
+        "/auth/register",
+        json={"email": email, "password": password},
+    )
+    assert registration.status_code == 201
+    return client.post(
+        "/auth/login",
+        json={"email": email, "password": password},
+    )
+
+
+def test_login_returns_access_and_refresh_tokens(client):
+    response = _register_and_login(client, "refresh@example.com")
+    assert response.status_code == 200
+    data = response.json()
+    assert data["access_token"]
+    assert data["refresh_token"]
+    assert data["token_type"] == "bearer"
+
+
+def test_refresh_token_success(client):
+    login = _register_and_login(client, "refresh2@example.com")
+    old_refresh_token = login.json()["refresh_token"]
+
+    response = client.post(
+        "/auth/refresh",
+        json={"refresh_token": old_refresh_token},
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["access_token"]
+    assert data["refresh_token"]
+    assert data["refresh_token"] != old_refresh_token
+
+
+def test_refresh_token_cannot_be_reused(client):
+    login = _register_and_login(client, "reuse@example.com")
+    old_token = login.json()["refresh_token"]
+
+    first_refresh = client.post(
+        "/auth/refresh",
+        json={"refresh_token": old_token},
+    )
+    second_refresh = client.post(
+        "/auth/refresh",
+        json={"refresh_token": old_token},
+    )
+    assert first_refresh.status_code == 200
+    assert second_refresh.status_code == 401
+
+
+def test_logout_success(client):
+    login = _register_and_login(client, "logout@example.com")
+    refresh_token = login.json()["refresh_token"]
+
+    response = client.post(
+        "/auth/logout",
+        json={"refresh_token": refresh_token},
+    )
+    assert response.status_code == 200
+    assert response.json()["message"] == "Successfully logged out"
+
+    reused = client.post(
+        "/auth/refresh",
+        json={"refresh_token": refresh_token},
+    )
+    assert reused.status_code == 401
+
+
+def test_refresh_token_invalid(client):
+    response = client.post(
+        "/auth/refresh",
+        json={"refresh_token": "non-existent-invalid-refresh-token"},
+    )
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Invalid or expired refresh token"
+
+
+def test_refresh_token_expired(client):
+    login = _register_and_login(client, "expired@example.com")
+    refresh_token = login.json()["refresh_token"]
+
+    db = TestingSessionLocal()
+    try:
+        db_token = db.scalar(
+            select(RefreshToken).where(
+                RefreshToken.token_hash == hash_refresh_token(refresh_token)
+            )
+        )
+        assert db_token is not None
+        db_token.expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+        db.commit()
+    finally:
+        db.close()
+
+    response = client.post(
+        "/auth/refresh",
+        json={"refresh_token": refresh_token},
+    )
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Invalid or expired refresh token"
+
+
+def test_refresh_token_inactive_user(client):
+    login = _register_and_login(client, "inactive_refresh@example.com")
+    refresh_token = login.json()["refresh_token"]
+
+    db = TestingSessionLocal()
+    try:
+        user = db.scalar(
+            select(User).where(User.email == "inactive_refresh@example.com")
+        )
+        assert user is not None
+        user.is_active = False
+        db.commit()
+    finally:
+        db.close()
+
+    response = client.post(
+        "/auth/refresh",
+        json={"refresh_token": refresh_token},
+    )
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Invalid or expired refresh token"
+
+    db = TestingSessionLocal()
+    try:
+        db_token = db.scalar(
+            select(RefreshToken).where(
+                RefreshToken.token_hash == hash_refresh_token(refresh_token)
+            )
+        )
+        assert db_token is not None
+        assert db_token.revoked_at is not None
+
+        user_tokens = db.scalars(
+            select(RefreshToken).where(RefreshToken.user_id == db_token.user_id)
+        ).all()
+        assert len(user_tokens) == 1
+    finally:
+        db.close()
